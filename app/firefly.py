@@ -21,11 +21,30 @@ def client() -> httpx.Client:
         "Content-Type": "application/json"})
 
 
+def explain(r: httpx.Response) -> str:
+    """Firefly's error in plain English (its own messages follow the ledger's language, here German)."""
+    where = f"{r.request.method} {r.request.url.path}"
+    if r.status_code == 401:
+        return f"Firefly rejected the access token ({where}): set a new one in Settings, Money"
+    if r.status_code == 404:
+        return f"Firefly does not know this item ({where})"
+    if r.status_code == 422:
+        try:
+            fields = sorted({k.split(".")[-1] for k in (r.json().get("errors") or {})})
+        except ValueError:
+            fields = []
+        return f"Firefly refused the data ({where}" + (f", fields: {', '.join(fields)[:120]}" if fields else "") + ")"
+    if r.status_code >= 500:
+        return f"Firefly server error {r.status_code} ({where})"
+    return f"Firefly answered {r.status_code} ({where})"
+
+
 def _check(r: httpx.Response) -> dict:
     if r.status_code == 422 and "Duplicate" in r.text:
         raise Duplicate(r.text[:200])
     if r.status_code >= 400:
-        raise RuntimeError(f"firefly {r.request.method} {r.request.url.path}: {r.status_code} {r.text[:300]}")
+        log.warning("firefly %s %s: %s %s", r.request.method, r.request.url.path, r.status_code, r.text[:300])
+        raise RuntimeError(explain(r))
     return r.json() if r.content else {}
 
 

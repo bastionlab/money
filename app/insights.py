@@ -42,7 +42,7 @@ def anomalies(splits: list[dict], start: date, end: date) -> list[dict]:
             if dup and amt >= 5:
                 out.append({"journal_id": jid, "group_id": s["group_id"], "date": s["date"][:10], "amount": -amt,
                             "payee": s.get("destination_name"), "category": s.get("category_name"), "kind": "duplicate",
-                            "reason": f"zweimal {amt:.2f} € am selben Tag"})
+                            "reason": f"twice {amt:.2f} € on the same day"})
                 continue
             before = [float(r["amount"]) for r in rows[:i]]
             if len(before) < 4 or s.get("category_name") in CALM:
@@ -51,7 +51,7 @@ def anomalies(splits: list[dict], start: date, end: date) -> list[dict]:
             if amt >= 20 and amt > max(3 * med, med + 30):
                 out.append({"journal_id": jid, "group_id": s["group_id"], "date": s["date"][:10], "amount": -amt,
                             "payee": s.get("destination_name"), "category": s.get("category_name"), "kind": "high",
-                            "reason": f"sonst ~{med:.2f} €, jetzt {amt:.2f} €"})
+                            "reason": f"usually ~{med:.2f} €, now {amt:.2f} €"})
     return sorted(out, key=lambda x: x["date"], reverse=True)
 
 
@@ -60,8 +60,8 @@ def notify_new_anomalies(splits: list[dict]) -> int:
     sent = set(store.get("anomaly_sent", []) or [])
     new = [a for a in anomalies(splits, date.today() - timedelta(days=10), date.today()) if a["journal_id"] not in sent]
     for a in new:
-        icon = "⚠️" if a["kind"] == "duplicate" else "📈"
-        notify.send(f"{icon} Auffällig: <b>{a['payee']}</b> {abs(a['amount']):.2f} € ({a['date'][8:10]}.{a['date'][5:7]}.) – {a['reason']}")
+        kind = "Possible double charge" if a["kind"] == "duplicate" else "Unusual charge"
+        notify.send(f"{kind}: <b>{a['payee']}</b> {abs(a['amount']):.2f} € ({a['date'][:10]}): {a['reason']}")
         sent.add(a["journal_id"])
     store.put("anomaly_sent", sorted(sent)[-2000:])
     return len(new)
@@ -95,10 +95,26 @@ def networth(c) -> dict:
     for d in days:
         last = depot.get(d.isoformat(), last)
         dep.append(round(last, 2))
+    # Trade Republic cash exists twice once Enable Banking is linked (pytr's account up to the switch, EB's from then on):
+    # one curve = pytr's history until EB's first booking, shifted to meet EB's value, then EB's own
+    pyt = next((a for a in accs if a["key"] == "tr:cash"), None)
+    ebt = next((a for a in accs if a["key"].startswith("eb:") and a["name"].startswith("Trade Republic")), None)
+    extra = {}
+    if pyt and ebt:
+        eb_days = [s["date"][:10] for s in sp if ebt["firefly_id"] in (s.get("source_id"), s.get("destination_id"))]
+        if eb_days:
+            i0 = next(i for i, d in enumerate(days) if d.isoformat() >= min(eb_days))
+            p, e = series[pyt["name"]], series[ebt["name"]]
+            shift = e[i0] - p[i0]
+            series[ebt["name"]] = [round(x + shift, 2) for x in p[:i0]] + e[i0:]
+            del series[pyt["name"]]
+            accs = [a for a in accs if a is not pyt]
+            extra[ebt["firefly_id"]] = pyt["firefly_id"]
     # before an account's first booking its balance is unknown, not 0: start once every account with money has begun
     firsts = []
     for a in accs:
-        mine = [s["date"][:10] for s in sp if a["firefly_id"] in (s.get("source_id"), s.get("destination_id"))]
+        ids = {a["firefly_id"], extra.get(a["firefly_id"])} - {None}
+        mine = [s["date"][:10] for s in sp if s.get("source_id") in ids or s.get("destination_id") in ids]
         if mine:
             i0 = next(i for i, d in enumerate(days) if d.isoformat() >= min(mine))
             v = series[a["name"]]
@@ -111,7 +127,7 @@ def networth(c) -> dict:
             "depot": dep[first:]}
 
 
-MONTHS = ["Januar", "Februar", "März", "April", "Mai", "Juni", "Juli", "August", "September", "Oktober", "November", "Dezember"]
+MONTHS = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
 
 
 def _eur(n: float) -> str:
@@ -125,37 +141,37 @@ def month_report(month: str) -> str:
     start = date(y, m, 1)
     end = (start + timedelta(days=32)).replace(day=1) - timedelta(days=1)
     saldo = L["income"] - L["spending"]
-    lines = [f"📊 <b>{MONTHS[m - 1]} {y}</b>",
-             f"Ein {_eur(L['income'])} · Aus {_eur(L['spending'])} · Saldo <b>{'+' if saldo >= 0 else '−'}{_eur(abs(saldo))}</b>"]
+    lines = [f"<b>{MONTHS[m - 1]} {y}</b>",
+             f"In {_eur(L['income'])} · Out {_eur(L['spending'])} · Balance <b>{'+' if saldo >= 0 else '−'}{_eur(abs(saldo))}</b>"]
     if L.get("avg_spending"):
         diff = L["spending"] - L["avg_spending"]
-        lines.append(f"Ausgaben {'über' if diff > 0 else 'unter'} Ø der 3 Vormonate: {'+' if diff > 0 else '−'}{_eur(abs(diff))}")
+        lines.append(f"Spending {'above' if diff > 0 else 'below'} the 3-month average: {'+' if diff > 0 else '−'}{_eur(abs(diff))}")
     if L["income"] > 0:
-        lines.append(f"Sparquote {100 * saldo / L['income']:.0f} %")
+        lines.append(f"Savings rate {100 * saldo / L['income']:.0f} %")
     top = L["categories"][:3]
     if top:
         lines.append("Top: " + ", ".join(f"{c['name']} {_eur(c['amount'])}" for c in top))
     big = sorted((t for t in L["transactions"] if t["amount"] < 0 and t["category"] not in NOT_SPENDING), key=lambda t: t["amount"])[:3]
     if big:
-        lines.append("Größte: " + ", ".join(f"{t['alias'] or t['payee']} {_eur(-t['amount'])}" for t in big))
+        lines.append("Largest: " + ", ".join(f"{t['alias'] or t['payee']} {_eur(-t['amount'])}" for t in big))
     with store.connect() as con:
         subs = [dict(r) for r in con.execute("SELECT * FROM subs WHERE dismissed=0 AND state='active' AND COALESCE(kind,'out')='out'")]
     per = {"weekly": 4.33, "monthly": 1, "quarterly": 1 / 3, "yearly": 1 / 12}
-    lines.append(f"Abos: {_eur(sum(x['amount'] * per[x['period']] for x in subs))} / Monat")
+    lines.append(f"Subscriptions: {_eur(sum(x['amount'] * per[x['period']] for x in subs))} / month")
     t0 = datetime.combine(start, datetime.min.time()).timestamp()
     t1 = datetime.combine(end + timedelta(days=1), datetime.min.time()).timestamp()
     moved = [x for x in subs if x.get("changed") and t0 <= x["changed"] < t1]
     new = [x for x in subs if x.get("first_seen") and t0 <= x["first_seen"] < t1]
     if new:
-        lines.append("Neue Abos: " + ", ".join(x.get("name") or x["payee"] for x in new))
+        lines.append("New subscriptions: " + ", ".join(x.get("name") or x["payee"] for x in new))
     if moved:
-        lines.append("Teurer: " + ", ".join(f"{x.get('name') or x['payee']} {x['prev_amount']:.2f} → {x['amount']:.2f} €" for x in moved))
+        lines.append("Price up: " + ", ".join(f"{x.get('name') or x['payee']} {x['prev_amount']:.2f} -> {x['amount']:.2f} €" for x in moved))
     with firefly.client() as c:
         sp = firefly.splits(c, start - timedelta(days=400), end)
         nw = networth(c)
     odd = anomalies(sp, start, end)
     if odd:
-        lines.append(f"Auffällig: {len(odd)} – " + ", ".join(f"{a['payee']} {abs(a['amount']):.0f} €" for a in odd[:3]))
+        lines.append(f"Unusual: {len(odd)}: " + ", ".join(f"{a['payee']} {abs(a['amount']):.0f} €" for a in odd[:3]))
     days = nw["days"]
     if days:
         def worth(i):
@@ -163,7 +179,7 @@ def month_report(month: str) -> str:
         i_end = max(i for i, d in enumerate(days) if d <= end.isoformat())
         i_start = next((i for i, d in enumerate(days) if d >= start.isoformat()), 0)
         i_prev = max(0, i_start - 1)
-        lines.append(f"Vermögen: {_eur(worth(i_end))} ({'+' if worth(i_end) >= worth(i_prev) else '−'}{_eur(abs(worth(i_end) - worth(i_prev)))} im Monat)")
+        lines.append(f"Net worth: {_eur(worth(i_end))} ({'+' if worth(i_end) >= worth(i_prev) else '−'}{_eur(abs(worth(i_end) - worth(i_prev)))} this month)")
     return "\n".join(lines)
 
 

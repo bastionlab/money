@@ -29,6 +29,12 @@ def _book(c, con, acc: dict, rows: list[dict], new: list[dict]) -> int:
     for r in rows:
         if con.execute("SELECT 1 FROM seen WHERE key=?", (r["key"],)).fetchone():
             continue
+        if not round(float(r["amount"] or 0), 2):
+            # a 0,00 line (a card check, a cancelled booking): Firefly refuses it with 422, and that used to abort
+            # the whole account on every run (DKB imported nothing from 2026-11-30)
+            con.execute("INSERT OR IGNORE INTO seen VALUES (?,?,?)", (r["key"], None, store.now()))
+            con.commit()
+            continue
         r["payee"] = ai.merchant(r["payee"], r["purpose"])
         try:
             gid, jid, cat = firefly.add(c, account_id=acc["firefly_id"], amount=r["amount"], day=r["date"],
@@ -36,6 +42,9 @@ def _book(c, con, acc: dict, rows: list[dict], new: list[dict]) -> int:
                                         external_id=r["key"][:250], notes=r.get("notes", ""), category=r.get("category"))
         except firefly.Duplicate:
             con.execute("INSERT OR IGNORE INTO seen VALUES (?,?,?)", (r["key"], None, store.now()))
+            continue
+        except Exception as e:  # noqa: BLE001 - one bad line is logged and tried again next run, the rest still books
+            log.warning("%s: line %s %s %s not booked: %s", acc.get("name"), r["date"], r["amount"], r["payee"][:40], str(e)[:200])
             continue
         con.execute("INSERT OR IGNORE INTO seen VALUES (?,?,?)", (r["key"], jid, store.now()))
         if r.get("fund"):  # the DKB debit that paid this PayPal purchase is a top-up, not a second purchase
@@ -55,6 +64,7 @@ def _book(c, con, acc: dict, rows: list[dict], new: list[dict]) -> int:
 
 def _eb_rows(uid: str, txs: list[dict]) -> list[dict]:
     rows = []
+    hashed: Counter = Counter()
     for t in txs:
         if t.get("status") not in (None, "BOOK"):
             continue  # pending lines change id/amount when they book; take them once booked
@@ -65,6 +75,9 @@ def _eb_rows(uid: str, txs: list[dict]) -> list[dict]:
         purpose = " ".join(t.get("remittance_information") or []).strip()
         ref = t.get("entry_reference") or t.get("transaction_id") or hashlib.sha1(json.dumps(
             [t.get("booking_date"), amt, party.get("name"), purpose], sort_keys=True).encode()).hexdigest()[:20]
+        hashed[ref] += 1
+        if hashed[ref] > 1:  # no bank id and identical twice on one day (two Sparplans): both are real
+            ref = f"{ref}:{hashed[ref]}"
         rows.append({"key": f"eb:{uid}:{ref}", "date": t.get("booking_date") or t.get("value_date") or t.get("transaction_date"),
                      "amount": amt, "payee": (party.get("name") or purpose[:60] or "").strip(), "purpose": purpose})
     return rows
@@ -151,33 +164,79 @@ def pair_late_paypal(c) -> int:
     return n
 
 
+def _tr_categories(c, rows: list[dict]) -> None:
+    """Enable Banking gives Trade Republic rows no payee or text. A debit of a known Sparplan amount is an investment,
+    a small credit in the first days of the month is the interest (booked under Investments like before)."""
+    if not any(not r["payee"] and not r["purpose"] for r in rows):
+        return
+    past = firefly.splits(c, date.today() - timedelta(days=120), date.today() + timedelta(days=1))
+    plans = {round(float(s["amount"]), 2) for s in past if s["type"] == "withdrawal" and s.get("category_name") == "Investments"
+             and "Trade Republic" in (s.get("source_name") or "")}
+    for r in rows:
+        if r["payee"] or r["purpose"]:
+            continue
+        if (r["amount"] < 0 and round(-r["amount"], 2) in plans) or (0 < r["amount"] < 100 and int(r["date"][8:10]) <= 3):
+            r["category"] = "Investments"
+
+
 def sync_eb(c, summary: dict, new: list[dict]) -> None:
     if not eb.configured():
         return
+    outcome: list[tuple[dict, str | None]] = []
     with store.connect() as con:
         accts = [dict(r) for r in con.execute("SELECT * FROM accounts WHERE source='eb'")]
         links = {r["session_id"]: dict(r) for r in con.execute("SELECT * FROM links")}
         for a in accts:
             link = links.get(a["session_id"])
             if not link or (link["valid_until"] and link["valid_until"] < datetime.now(timezone.utc).isoformat()):
-                con.execute("UPDATE accounts SET error=? WHERE key=?", ("Zugriff abgelaufen – neu verbinden", a["key"]))
+                con.execute("UPDATE accounts SET error=? WHERE key=?", ("Bank access expired, reconnect it", a["key"]))
                 continue
             uid = a["key"][3:]
+            # the bank's daily request cap (429) is spent: leave this account alone for a while, it only adds to the count
+            paused = store.get(f"eb_429:{uid}") or 0
+            if time.time() < paused:
+                summary[a["name"]] = "daily bank limit, retrying later"
+                continue
             try:
                 bal = eb.balance(uid)
                 rows = [r for r in _eb_rows(uid, eb.transactions(uid, _since(a["last_sync"], 10).isoformat())) if r["date"]]
+                if a["name"].startswith("Trade Republic"):
+                    _tr_categories(c, rows)
                 if a["name"].lower().startswith("paypal"):
                     _paypal_funding(c, con, a, rows)
                 n = _book(c, con, a, rows, new)
                 con.execute("UPDATE accounts SET balance=?, balance_at=?, last_sync=?, error=NULL WHERE key=?",
                             (bal, store.now(), store.now(), a["key"]))
                 summary[a["name"]] = n
+                outcome.append((a, None))
                 if not a["last_sync"] and rows and bal is not None:
                     _opening(c, a, bal, min(r["date"] for r in rows))
             except Exception as e:  # noqa: BLE001 - one bank failing must not stop the others
                 log.warning("%s: %s", a["name"], e)
                 con.execute("UPDATE accounts SET error=? WHERE key=?", (str(e)[:300], a["key"]))
                 summary[a["name"]] = f"error: {str(e)[:80]}"
+                outcome.append((a, str(e)))
+    _account_alerts(outcome)
+
+
+def _account_alerts(outcome: list[tuple[dict, str | None]]) -> None:
+    """tell the owner once when an account keeps failing for a day, and once when it works again (2026-12-24: the run
+    still counted as ok, so the whole-sync alert never fired while DKB imported nothing for three weeks). Runs after
+    sync_eb's transaction: store.put opens its own connection and would hit "database is locked" inside it."""
+    for a, err in outcome:
+        k = a["key"]
+        if err is None:
+            store.put(f"acc_err_since:{k}", 0)
+            if store.get(f"acc_fail:{k}"):
+                store.put(f"acc_fail:{k}", False)
+                notify.send(f"{a['name']} syncs again", "alerts")
+            continue
+        if "429" in err:
+            store.put(f"eb_429:{k[3:]}", time.time() + 12 * 3600)
+        first = store.get(f"acc_err_since:{k}") or time.time()
+        store.put(f"acc_err_since:{k}", first)
+        if time.time() - first > 86400 and not store.get(f"acc_fail:{k}"):
+            store.put(f"acc_fail:{k}", notify.send(f"{a['name']} has not synced for a day: <code>{err[:160]}</code>", "alerts"))
 
 
 def _opening(c, acc: dict, bank_balance: float, earliest: str) -> None:
@@ -185,6 +244,11 @@ def _opening(c, acc: dict, bank_balance: float, earliest: str) -> None:
     booked = firefly.account_balance(c, acc["firefly_id"])
     firefly.set_opening_balance(c, acc["firefly_id"], round(bank_balance - booked, 2),
                                 date.fromisoformat(earliest) - timedelta(days=1))
+
+
+def _eb_tr_linked() -> bool:
+    with store.connect() as con:
+        return bool(con.execute("SELECT 1 FROM accounts WHERE source='eb' AND name LIKE 'Trade Republic%'").fetchone())
 
 
 def sync_tr(c, summary: dict, new: list[dict]) -> None:
@@ -200,18 +264,22 @@ def sync_tr(c, summary: dict, new: list[dict]) -> None:
     t = tr.session()
     if not t:   # TR caps a login at 24 h; no auto prompt, you log in from Konten when you want fresh data
         with store.connect() as con:
-            con.execute("UPDATE accounts SET error=? WHERE key='tr:cash'", ("Login nötig – in der TR-App bestätigen", ))
+            con.execute("UPDATE accounts SET error=? WHERE key='tr:cash'", ("Login needed: log in again from Money, Accounts", ))
         summary["Trade Republic"] = "needs login"
         return
     try:
         pf = tr.portfolio(t)
-        since = _since(a["last_sync"], 7)
-        txs = tr.transactions(t, datetime.combine(since, datetime.min.time()).timestamp())
-        rows = [{"key": f"tr:{x['id']}", "date": x["date"], "amount": x["amount"], "payee": x["payee"],
-                 "purpose": x["purpose"] or str(x["kind"]), "notes": str(x["kind"]),
-                 "category": "Investments" if x["invest"] else None} for x in txs]
+        # Trade Republic's cash bookings come from Enable Banking once that account is linked; pytr then only feeds the depot
+        eb_tr = _eb_tr_linked()
+        rows = []
+        if not eb_tr:
+            since = _since(a["last_sync"], 7)
+            txs = tr.transactions(t, datetime.combine(since, datetime.min.time()).timestamp())
+            rows = [{"key": f"tr:{x['id']}", "date": x["date"], "amount": x["amount"], "payee": x["payee"],
+                     "purpose": x["purpose"] or str(x["kind"]), "notes": str(x["kind"]),
+                     "category": "Investments" if x["invest"] else None} for x in txs]
         with store.connect() as con:
-            n = _book(c, con, a, rows, new)
+            n = _book(c, con, a, rows, new) if rows else 0
             con.execute("INSERT INTO portfolio VALUES (?,?,?,?,?) ON CONFLICT(day) DO UPDATE SET value=excluded.value,"
                         "cash=excluded.cash, invested=excluded.invested, positions=excluded.positions",
                         (date.today().isoformat(), pf["value"], pf["cash"], pf["invested"], json.dumps(pf["positions"])))
@@ -340,7 +408,7 @@ def remind_consents() -> None:
     soon = (datetime.now(timezone.utc) + timedelta(days=REMIND_DAYS)).isoformat()
     with store.connect() as con:
         for l in con.execute("SELECT * FROM links WHERE valid_until < ? AND reminded < ?", (soon, time.time() - 86400)):
-            notify.send(f"{l['aspsp']}: Kontozugriff läuft am {l['valid_until'][:10]} ab – einmal neu verbinden{': ' + REDIRECT_URL if REDIRECT_URL else ''}", "alerts")
+            notify.send(f"{l['aspsp']}: bank access ends on {l['valid_until'][:10]}. Reconnect it once{': ' + REDIRECT_URL if REDIRECT_URL else ''}", "alerts")
             con.execute("UPDATE links SET reminded=? WHERE session_id=?", (time.time(), l["session_id"]))
 
 
@@ -371,10 +439,10 @@ def run() -> dict:
         summary["error"] = str(e)[:300]
         ok = 0
         if not store.get("sync_fail_sent"):  # once per outage, an all-clear when it works again
-            store.put("sync_fail_sent", notify.send(f"Sync fehlgeschlagen: <code>{summary['error'][:200]}</code>", "alerts"))
+            store.put("sync_fail_sent", notify.send(f"Money sync failed: <code>{summary['error'][:200]}</code>", "alerts"))
     if ok and store.get("sync_fail_sent"):
         store.put("sync_fail_sent", False)
-        notify.send("✅ Sync läuft wieder", "alerts")
+        notify.send("Money sync works again", "alerts")
     with store.connect() as con:
         con.execute("INSERT INTO runs (started,finished,ok,summary) VALUES (?,?,?,?)",
                     (started, time.time(), ok, json.dumps(summary)))

@@ -40,7 +40,7 @@ def send(text: str, channel: str = "money") -> bool:
     url = _hook(channel) or _hook("money")
     if not url:
         return False
-    body = _markdown(("💶 " if channel == "alerts" else "") + text)
+    body = _markdown(("Money: " if channel == "alerts" else "") + text)
     try:
         for i in range(0, len(body), 1900):  # 2000 chars per message
             r = httpx.post(url, timeout=15, json={"content": body[i:i + 1900], "allowed_mentions": {"parse": []}, "flags": 4})  # 4 = no link previews

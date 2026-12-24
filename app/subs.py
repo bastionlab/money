@@ -171,7 +171,7 @@ def refresh_manual(con, sub: dict, splits: list[dict]) -> dict | None:
     moved = sub.get("kind") != "in" and sub.get("last_date") and sub["last_date"] != last_day.isoformat() \
         and abs(amt - (sub.get("amount") or amt)) >= 0.01
     if moved:
-        notify.send(f"Preisänderung: <b>{sub.get('name') or sub['payee']}</b> {sub['amount']:.2f} € → {amt:.2f} €")
+        notify.send(f"Price change: <b>{sub.get('name') or sub['payee']}</b> {sub['amount']:.2f} € -> {amt:.2f} €")
     con.execute("UPDATE subs SET amount=?, prev_amount=?, last_date=?, next_date=?, count=?, state=?, match_amount=?, "
                 "changed=COALESCE(?,changed) WHERE key=?",
                 (amt, sub["amount"] if moved else prev, last_day.isoformat(), nxt.isoformat(), len(rows), state,
@@ -203,12 +203,12 @@ def update(splits: list[dict]) -> dict:
                             (f["key"], f["payee"], f["category"], f["period"], f["amount"], f["prev_amount"], f["last_date"],
                              f["next_date"], f["count"], stamp, None, f["state"]))
                 if not first_run and f["state"] == "active":
-                    notify.send(f"Neues Abo erkannt: <b>{f['payee']}</b> {f['amount']:.2f} € / {f['period']}")
+                    notify.send(f"New subscription found: <b>{f['payee']}</b> {f['amount']:.2f} € / {f['period']}")
                 continue
             price_moved = o["last_date"] != f["last_date"] and abs(f["amount"] - (o["amount"] or 0)) >= 0.01
             if price_moved:
                 changed += 1
-                notify.send(f"Preisänderung: <b>{f['payee']}</b> {o['amount']:.2f} € → {f['amount']:.2f} €")
+                notify.send(f"Price change: <b>{f['payee']}</b> {o['amount']:.2f} € -> {f['amount']:.2f} €")
             con.execute("UPDATE subs SET payee=?,category=?,period=?,amount=?,prev_amount=?,last_date=?,next_date=?,count=?,state=?,"
                         "changed=COALESCE(?,changed) WHERE key=?",
                         (f["payee"], f["category"], f["period"], f["amount"], o["amount"] if price_moved else o["prev_amount"],

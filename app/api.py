@@ -174,7 +174,12 @@ def _forecast(L: dict, prev: list[dict], sp: list[dict]) -> dict:
             if d > today:
                 extra_in += x["amount"]
             d += timedelta(days=round(step[x["period"]]))
+    gehalt_sub = next((a for a in active if a.get("kind") == "in" and a.get("category") == "Gehalt"), None)
     active = [a for a in active if a.get("kind") != "in"]
+    # a charge that should have come already but didn't match (price jumped, payee changed) is not projected
+    # forward as if it were still running: leave it out and say so
+    stale = [a for a in active if a.get("next_date") and date.fromisoformat(a["next_date"]) < today]
+    active = [a for a in active if a not in stale]
     due = 0.0
     for x in active:
         d = date.fromisoformat(x["next_date"]) if x.get("next_date") else None
@@ -182,7 +187,7 @@ def _forecast(L: dict, prev: list[dict], sp: list[dict]) -> dict:
             if d > today:
                 due += x["amount"]
             d += timedelta(days=round(step[x["period"]]))
-    subs_month = sum(x["amount"] * 30.4 / step[x["period"]] for x in active)
+    subs_month = sum(x["amount"] * 30.4 / step[x["period"]] for x in active + stale)  # stale ones sit in the past months too
     spend_prev = sorted(p["spending"] for p in prev)
     usual = spend_prev[len(spend_prev) // 2] if spend_prev else L["spending"] / max(today.day, 1) * 30.4
     pace = max(0.0, usual - subs_month) / (end.day)  # everyday spending per day, without the Abos
@@ -195,10 +200,13 @@ def _forecast(L: dict, prev: list[dict], sp: list[dict]) -> dict:
     this = gehalt.pop(today.strftime("%Y-%m"), 0.0)
     past = sorted(v for k, v in gehalt.items() if k >= (start - timedelta(days=95)).strftime("%Y-%m"))
     usual_pay = past[len(past) // 2] if past else 0.0
+    if gehalt_sub and gehalt_sub.get("amount"):  # same figure as the Abos card (mean of the last finished months)
+        usual_pay = float(gehalt_sub["amount"])
     income = L["income"] + max(0.0, usual_pay - this) + extra_in
     return {"spending": round(spend, 2), "income": round(income, 2), "saldo": round(income - spend, 2),
             "subs_due": round(due, 2), "pace_day": round(pace, 2), "days_left": left,
-            "rest_out": round(spend - L["spending"], 2), "rest_in": round(income - L["income"], 2)}
+            "rest_out": round(spend - L["spending"], 2), "rest_in": round(income - L["income"], 2),
+            "stale_subs": [x.get("name") or x["payee"] for x in stale]}
 
 
 PER_MONTH = {"weekly": 4.33, "monthly": 1, "quarterly": 1 / 3, "yearly": 1 / 12}
@@ -226,7 +234,9 @@ def overview(month: str | None = None) -> dict:
     except Exception as e:  # noqa: BLE001 - still show accounts/setup if Firefly is down
         ledger_error = str(e)[:200]
     invest_value = (pf[-1]["value"] - (pf[-1]["cash"] or 0)) if pf else 0
-    cash = sum(a["balance"] or 0 for a in accounts)
+    # the pytr cash row duplicates the Enable Banking Trade Republic account once that is linked: count it once
+    eb_tr = any(a["source"] == "eb" and (a["name"] or "").startswith("Trade Republic") for a in accounts)
+    cash = sum(a["balance"] or 0 for a in accounts if not (eb_tr and a["key"] == "tr:cash"))
     monthly_subs = sum(s["amount"] * PER_MONTH[s["period"]] - s["share_monthly"] for s in subs if s["state"] == "active" and s["kind"] == "out")
     monthly_in = sum(s["amount"] * PER_MONTH[s["period"]] for s in subs if s["state"] == "active" and s["kind"] == "in")
     return {
@@ -315,13 +325,13 @@ def subs_add(body: SubAdd) -> dict:
     picked = sorted((s for s in _all_splits() if s["transaction_journal_id"] in ids and s["type"] in ("withdrawal", "deposit")),
                     key=lambda s: s["date"])
     if not picked:
-        raise HTTPException(400, "keine Buchungen ausgewählt")
+        raise HTTPException(400, "no bookings selected")
     if len({s["type"] for s in picked}) > 1:
-        raise HTTPException(400, "nur Abbuchungen oder nur Eingänge auswählen")
+        raise HTTPException(400, "select only payments or only income")
     kind = "in" if picked[0]["type"] == "deposit" else "out"
     keys = {_pkey(s) for s in picked}
     if len(keys) > 1 or not next(iter(keys)):
-        raise HTTPException(400, "die Buchungen gehören zu verschiedenen Empfängern")
+        raise HTTPException(400, "the bookings belong to different payees")
     pkey = keys.pop()
     amounts = sorted(float(s["amount"]) for s in picked)
     median = amounts[len(amounts) // 2]
@@ -363,14 +373,14 @@ def subs_share(body: SubShare) -> dict:
     with store.connect() as con:
         row = con.execute("SELECT * FROM subs WHERE key=?", (body.key,)).fetchone()
         if not row or (row["kind"] or "out") != "out":
-            raise HTTPException(404, "kein solches Abo")
+            raise HTTPException(404, "no such subscription")
         shares = {x["pkey"]: x for x in json.loads(row["shares"] or "[]")}
         if body.remove:
             shares.pop(body.remove, None)
         ids = set(body.journal_ids)
         picked = sorted((s for s in _all_splits() if s["transaction_journal_id"] in ids and s["type"] == "deposit"), key=lambda s: s["date"])
         if ids and not picked:
-            raise HTTPException(400, "nur Eingänge können Anteile sein")
+            raise HTTPException(400, "only income can be a share")
         for s in picked:  # the latest booking per payer sets what they pay
             k = _pkey(s)
             if k:
@@ -403,7 +413,7 @@ def subs_edit(body: SubEdit) -> dict:
     with store.connect() as con:
         row = con.execute("SELECT * FROM subs WHERE key=?", (body.key,)).fetchone()
         if not row:
-            raise HTTPException(404, "kein solches Abo")
+            raise HTTPException(404, "no such subscription")
         if body.period in subs.PER_DAYS:
             nxt = None
             if row["last_date"]:
@@ -440,7 +450,7 @@ def payee_rename(body: Rename) -> dict:
     """A readable name for a payee ('H.R..Ullrich.Handels.Ge/Stadt' -> 'Ullrich'), shown everywhere; empty = back to the bank's."""
     key = norm_payee(body.name)
     if not key:
-        raise HTTPException(400, "kein Empfänger")
+        raise HTTPException(400, "no payee")
     a = store.get("aliases", {}) or {}
     if body.alias.strip():
         a[key] = body.alias.strip()[:60]
@@ -493,7 +503,7 @@ def networth() -> dict:
 
 @app.post("/notify/test", dependencies=[Depends(guard)])
 def notify_test() -> dict:
-    return notify.view() | {"sent": notify.send("✅ Money-Benachrichtigungen kommen ab jetzt hier an.")}
+    return notify.view() | {"sent": notify.send("Money notifications will arrive here from now on.")}
 
 
 @app.get("/report", dependencies=[Depends(guard)])
